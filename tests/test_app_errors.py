@@ -77,17 +77,19 @@ def test_logout_removes_access_to_trade_form(monkeypatch):
 
 
 def test_trade_provider_error_does_not_expose_provider_details(monkeypatch):
-    _, trade = fake_portfolio_client(monkeypatch)
+    client, trade = fake_portfolio_client(monkeypatch)
     trade.execute.side_effect = ValueError("synthetic-credential in upstream response")
     app = submit_trade()
     assert not app.exception
     assert "synthetic-credential" not in app.error[0].value
     assert "請先檢查交易帳本" in app.error[0].value
     assert app.sidebar.text_input[0].value == "2330"
-    draft = list(app.query_params["trade"])
+    draft = app.query_params["trade"]
     trade.execute.side_effect = None
     submit_button(app).click().run()
     assert app.sidebar.success and app.query_params["trade"] == draft
+    requests = [c.args[1]["p_request_id"] for c in client.rpc.call_args_list if c.args[0] == "ninja_record_trade"]
+    assert requests == [draft, draft]
     assert trade.execute.call_count == 2
 
 
@@ -115,7 +117,7 @@ def test_form_receipt_and_next_trade_have_separate_identities(monkeypatch, choic
     app.run()
     assert trade.execute.call_count == 1
     next(b for b in app.sidebar.button if b.label == "建立下一筆交易").click().run()
-    assert app.sidebar.radio and app.query_params["trade"][0] != calls[0]["p_request_id"]
+    assert app.sidebar.radio and app.query_params["trade"] != calls[0]["p_request_id"]
 
 
 def fake_portfolio_client(monkeypatch):
