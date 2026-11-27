@@ -1,5 +1,5 @@
-from datetime import datetime
-from decimal import Decimal
+from uuid import uuid4
+from postgrest.exceptions import APIError
 from typing import Any, Dict, List, Optional
 import pandas as pd
 from supabase import Client
@@ -237,149 +237,65 @@ class PortfolioService:
     # 買進與賣出交易記帳邏輯
     # -------------------------------------------------------------
     def record_buy(
-        self,
-        stock_id: str,
-        transacted_at: str,
-        price: float,
-        shares: int,
-        fee_discount: float = 0.6,
-        notes: str = "",
+        self, stock_id: str, transacted_at: str, price: float, shares: int,
+        fee_discount: float = 0.6, notes: str = "", *, request_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """記錄買進交易，並自動更新持股庫存與均價"""
-        fee = self.calculate_buy_fee(price, shares, fee_discount)
-        total_amount = round(price * shares + fee, 2)
-
-        # 1. 寫入交易流水帳
-        tx_data = {
-            "stock_id": stock_id,
-            "action": "BUY",
-            "transacted_at": transacted_at,
-            "price": price,
-            "shares": shares,
-            "fee": fee,
-            "tax": 0.0,
-            "total_amount": total_amount,
-            "realized_pnl": 0.0,
-            "realized_roi": 0.0,
-            "notes": notes,
-        }
-        self.client.table("transactions").insert(tx_data).execute()
-
-        # 2. 更新或新增持股庫存 (加權平均成本)
-        curr_holding = (
-            self.client.table("holdings")
-            .select("*")
-            .eq("stock_id", stock_id)
-            .execute()
-        )
-        if curr_holding.data:
-            existing = curr_holding.data[0]
-            old_shares = int(existing["shares"])
-            old_cost = float(existing["cost_price"])
-            new_shares = old_shares + shares
-            # 加權平均成本
-            new_avg_cost = round(
-                (old_shares * old_cost + shares * price) / new_shares, 2
-            )
-
-            self.client.table("holdings").update(
-                {
-                    "shares": new_shares,
-                    "cost_price": new_avg_cost,
-                    "updated_at": datetime.utcnow().isoformat(),
-                }
-            ).eq("stock_id", stock_id).execute()
-        else:
-            # 新增一檔持股，預設停損價為買進成本 -8%
-            default_stop_loss = round(price * 0.92, 2)
-            self.client.table("holdings").insert(
-                {
-                    "stock_id": stock_id,
-                    "shares": shares,
-                    "cost_price": price,
-                    "stop_loss_price": default_stop_loss,
-                    "notes": notes,
-                }
-            ).execute()
-
-        return {"status": "success", "action": "BUY", "stock_id": stock_id}
+        return self._record_trade("BUY", stock_id, transacted_at, price, shares,
+                                  fee_discount, notes, request_id)
 
     def record_sell(
-        self,
-        stock_id: str,
-        transacted_at: str,
-        price: float,
-        shares: int,
-        fee_discount: float = 0.6,
-        notes: str = "",
+        self, stock_id: str, transacted_at: str, price: float, shares: int,
+        fee_discount: float = 0.6, notes: str = "", *, request_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """記錄賣出交易，計算已實現損益並相應減少或清空持股"""
-        curr_holding = (
-            self.client.table("holdings")
-            .select("*")
-            .eq("stock_id", stock_id)
-            .execute()
-        )
-        if not curr_holding.data:
-            raise TradeValidationError(f"您目前並未持有 {stock_id}，無法進行賣出！")
+        return self._record_trade("SELL", stock_id, transacted_at, price, shares,
+                                  fee_discount, notes, request_id)
 
-        holding = curr_holding.data[0]
-        curr_shares = int(holding["shares"])
-        cost_price = float(holding["cost_price"])
-
-        if shares > curr_shares:
-            raise TradeValidationError(
-                f"賣出股數 ({shares}) 超過目前在庫持股數 ({curr_shares})！"
-            )
-
-        fee, tax = self.calculate_sell_fee_and_tax(price, shares, fee_discount)
-        total_amount = round(price * shares - fee - tax, 2)
-
-        # 計算這筆賣出的已實現損益
-        sold_cost = shares * cost_price
-        realized_pnl = round(total_amount - sold_cost, 2)
-        realized_roi = (
-            round((realized_pnl / sold_cost * 100), 2) if sold_cost > 0 else 0.0
-        )
-
-        # 1. 寫入交易明細
-        tx_data = {
-            "stock_id": stock_id,
-            "action": "SELL",
-            "transacted_at": transacted_at,
-            "price": price,
-            "shares": shares,
-            "fee": fee,
-            "tax": tax,
-            "total_amount": total_amount,
-            "realized_pnl": realized_pnl,
-            "realized_roi": realized_roi,
-            "notes": notes,
-        }
-        self.client.table("transactions").insert(tx_data).execute()
-
-        # 2. 更新庫存股數
-        rem_shares = curr_shares - shares
-        if rem_shares <= 0:
-            # 庫存已全數賣出，刪除持股
-            self.client.table("holdings").delete().eq(
-                "stock_id", stock_id
-            ).execute()
+    def _record_trade(self, action, stock_id, transacted_at, price, shares, discount, notes, request_id):
+        if action == "BUY":
+            fee, tax = self.calculate_buy_fee(price, shares, discount), 0.0
+            total = round(price * shares + fee, 2)
         else:
-            self.client.table("holdings").update(
-                {
-                    "shares": rem_shares,
-                    "updated_at": datetime.utcnow().isoformat(),
-                }
-            ).eq("stock_id", stock_id).execute()
+            fee, tax = self.calculate_sell_fee_and_tax(price, shares, discount)
+            total = round(price * shares - fee - tax, 2)
 
-        return {
-            "status": "success",
-            "action": "SELL",
-            "stock_id": stock_id,
-            "realized_pnl": realized_pnl,
-            "realized_roi": realized_roi,
+        params = {
+            "p_request_id": request_id or str(uuid4()), "p_stock_id": stock_id,
+            "p_action": action, "p_date": transacted_at, "p_price": price,
+            "p_shares": shares, "p_discount": discount, "p_notes": notes,
+            "p_fee": fee, "p_tax": tax, "p_total": total,
+            "p_stop": round(price * 0.92, 2),
         }
+        held_shares, held_cost = 0, None
+        for _ in range(6):
+            cost, pnl, roi = price, 0.0, 0.0
+            if action == "BUY" and held_shares:
+                cost = round((held_shares * held_cost + shares * price) / (held_shares + shares), 2)
+            elif action == "SELL" and held_shares:
+                sold_cost = shares * held_cost
+                pnl = round(total - sold_cost, 2)
+                roi = round(pnl / sold_cost * 100, 2) if sold_cost > 0 else 0.0
+            try:
+                result = self.client.rpc("ninja_record_trade", {
+                    **params, "p_expected_shares": held_shares, "p_expected_cost": held_cost,
+                    "p_cost": cost, "p_pnl": pnl, "p_roi": roi,
+                }).execute().data
+            except APIError as exc:
+                messages = {
+                    "NS001": f"您目前並未持有 {stock_id}，無法進行賣出！",
+                    "NS002": f"賣出股數 ({shares}) 超過目前在庫持股數！",
+                    "NS003": "此筆已用其他內容入帳，請核對交易帳本後再建立下一筆。",
+                    "NS004": "請檢查交易動作、成交價格及股數。",
+                }
+                if exc.code in messages:
+                    raise TradeValidationError(messages[exc.code]) from exc
+                raise
+            if result["status"] == "success":
+                return result
+            if result["status"] != "requote":
+                raise RuntimeError("Unexpected trade response")
+            held_shares = int(result["shares"] or 0)
+            held_cost = float(result["cost"]) if held_shares else None
+        raise TradeValidationError("持股持續變動，請使用同一筆表單再次送出。")
 
     def get_transactions_history(self, limit: int = 50) -> List[Dict[str, Any]]:
         """取得歷史買賣交易記錄"""

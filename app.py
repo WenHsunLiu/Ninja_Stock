@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
 from datetime import datetime
+from uuid import UUID, uuid4
 from src.services.portfolio_service import PortfolioService, TradeValidationError
 from src.config import settings
 from src.db.client import authorize, get_supabase_client, sign_in
@@ -100,51 +101,67 @@ with st.sidebar:
     st.markdown("---")
     st.subheader("📝 快速買賣記帳")
 
-    with st.form("trade_form", clear_on_submit=True):
-        action = st.radio("交易動作", ["買進 (BUY)", "賣出 (SELL)"], horizontal=True)
-        stock_id = st.text_input("股票代號 (例如: 2330, 2317)", max_chars=10).strip()
-        trans_date = st.date_input("成交日期", datetime.now().date())
-        price = st.number_input("成交單價 (元)", min_value=0.1, value=100.0, step=0.5, format="%.2f")
-        shares = st.number_input("成交股數 (1張 = 1000股)", min_value=1, value=1000, step=100)
-        fee_discount = st.slider("券商手續費折數", min_value=0.1, max_value=1.0, value=0.6, step=0.05, help="常見電子下單折數約 6 折 (0.6) 或 28 折 (0.28)")
-        notes = st.text_input("投資備註 (選填，如: 突破月線進場)")
+    # Keep the same draft identity across reruns, retries and a refresh of this URL.
+    try:
+        request_id = str(UUID(st.query_params.get("trade", "")))
+    except ValueError:
+        request_id = str(uuid4())
+        st.query_params["trade"] = request_id
 
-        submitted = st.form_submit_button("確認送出並更新庫存", use_container_width=True)
+    if "trade_receipt" in st.session_state:
+        st.success(st.session_state["trade_receipt"])
+    if st.button("建立下一筆交易", key=f"new_trade_{request_id}"):
+        st.query_params["trade"] = str(uuid4())
+        st.session_state.pop("trade_receipt", None)
+        st.rerun()
 
-        if submitted:
-            if not stock_id:
-                st.error("請輸入有效的股票代號！")
-            else:
-                date_str = trans_date.strftime("%Y-%m-%d")
-                action_type = "BUY" if "買進" in action else "SELL"
-                try:
-                    if action_type == "BUY":
-                        res = service.record_buy(
-                            stock_id=stock_id,
-                            transacted_at=date_str,
-                            price=float(price),
-                            shares=int(shares),
-                            fee_discount=float(fee_discount),
-                            notes=notes,
-                        )
-                        st.success(f"✅ 成功記錄買進 {stock_id} {shares} 股！庫存均價已自動更新。")
-                    else:
-                        res = service.record_sell(
-                            stock_id=stock_id,
-                            transacted_at=date_str,
-                            price=float(price),
-                            shares=int(shares),
-                            fee_discount=float(fee_discount),
-                            notes=notes,
-                        )
-                        pnl = res.get("realized_pnl", 0)
-                        roi = res.get("realized_roi", 0)
-                        st.success(f"✅ 成功記錄賣出 {stock_id}！已實現損益: NT$ {pnl:,.0f} ({roi:+.2f}%)")
-                    st.rerun()
-                except TradeValidationError as error:
-                    st.error(f"❌ {error}")
-                except Exception:
-                    st.error("❌ 無法確認交易結果。請先檢查交易帳本與持股，再決定是否重新送出。")
+    if "trade_receipt" not in st.session_state:
+        with st.form(f"trade_form_{request_id}", clear_on_submit=False):
+            action = st.radio("交易動作", ["買進 (BUY)", "賣出 (SELL)"], horizontal=True)
+            stock_id = st.text_input("股票代號 (例如: 2330, 2317)", max_chars=10).strip()
+            trans_date = st.date_input("成交日期", datetime.now().date())
+            price = st.number_input("成交單價 (元)", min_value=0.1, value=100.0, step=0.5, format="%.2f")
+            shares = st.number_input("成交股數 (1張 = 1000股)", min_value=1, value=1000, step=100)
+            fee_discount = st.slider("券商手續費折數", min_value=0.1, max_value=1.0, value=0.6, step=0.05, help="常見電子下單折數約 6 折 (0.6) 或 28 折 (0.28)")
+            notes = st.text_input("投資備註 (選填，如: 突破月線進場)")
+
+            submitted = st.form_submit_button("確認送出並更新庫存", use_container_width=True)
+
+            if submitted:
+                if not stock_id:
+                    st.error("請輸入有效的股票代號！")
+                else:
+                    date_str = trans_date.strftime("%Y-%m-%d")
+                    action_type = "BUY" if "買進" in action else "SELL"
+                    try:
+                        if action_type == "BUY":
+                            res = service.record_buy(
+                                stock_id=stock_id,
+                                transacted_at=date_str,
+                                price=float(price),
+                                shares=int(shares),
+                                fee_discount=float(fee_discount),
+                                notes=notes, request_id=request_id,
+                            )
+                            receipt = f"✅ 成功記錄買進 {stock_id} {shares} 股！庫存均價已自動更新。"
+                        else:
+                            res = service.record_sell(
+                                stock_id=stock_id,
+                                transacted_at=date_str,
+                                price=float(price),
+                                shares=int(shares),
+                                fee_discount=float(fee_discount),
+                                notes=notes, request_id=request_id,
+                            )
+                            pnl = res.get("realized_pnl", 0)
+                            roi = res.get("realized_roi", 0)
+                            receipt = f"✅ 成功記錄賣出 {stock_id}！已實現損益: NT$ {pnl:,.0f} ({roi:+.2f}%)"
+                        st.session_state["trade_receipt"] = receipt
+                        st.rerun()
+                    except TradeValidationError as error:
+                        st.error(f"❌ {error}")
+                    except Exception:
+                        st.error("❌ 無法確認交易結果。請先檢查交易帳本與持股，如需重試，請用這張表單再次送出。")
 
     st.markdown("---")
     st.info("💡 每天 17:30 GitHub Actions 會自動更新最新收盤價與三大法人籌碼。")

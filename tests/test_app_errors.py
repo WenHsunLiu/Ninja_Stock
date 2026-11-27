@@ -3,6 +3,7 @@ from time import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from postgrest.exceptions import APIError
 import pytest
 from streamlit.testing.v1 import AppTest
 
@@ -76,65 +77,48 @@ def test_logout_removes_access_to_trade_form(monkeypatch):
 
 
 def test_trade_provider_error_does_not_expose_provider_details(monkeypatch):
-    _, transactions = fake_portfolio_client(monkeypatch)
-    transactions.insert.return_value.execute.side_effect = ValueError(
-        "synthetic-credential in upstream response"
-    )
-
+    _, trade = fake_portfolio_client(monkeypatch)
+    trade.execute.side_effect = ValueError("synthetic-credential in upstream response")
     app = submit_trade()
-
     assert not app.exception
-    assert len(app.error) == 1
     assert "synthetic-credential" not in app.error[0].value
     assert "請先檢查交易帳本" in app.error[0].value
-    transactions.insert.assert_called_once()
+    assert app.sidebar.text_input[0].value == "2330"
+    draft = list(app.query_params["trade"])
+    trade.execute.side_effect = None
+    submit_button(app).click().run()
+    assert app.sidebar.success and app.query_params["trade"] == draft
+    assert trade.execute.call_count == 2
 
 
-@pytest.mark.parametrize(
-    ("holdings", "message"),
-    [
-        ([], "目前並未持有 2330"),
-        ([{"shares": 50, "cost_price": 90}], "超過目前在庫持股數"),
-    ],
-)
-def test_sell_validation_still_explains_why_trade_was_rejected(monkeypatch, holdings, message):
-    _, transactions = fake_portfolio_client(monkeypatch, holdings=holdings)
-
+@pytest.mark.parametrize(("code", "message"), [
+    ("NS001", "目前並未持有 2330"), ("NS002", "超過目前在庫持股數"),
+    ("NS003", "已用其他內容入帳"),
+])
+def test_sell_validation_still_explains_why_trade_was_rejected(monkeypatch, code, message):
+    _, trade = fake_portfolio_client(monkeypatch)
+    trade.execute.side_effect = APIError({"code": code, "message": "ignored", "details": "", "hint": ""})
     app = submit_trade("賣出 (SELL)")
-
     assert not app.exception
-    assert len(app.error) == 1
     assert message in app.error[0].value
-    transactions.insert.assert_not_called()
 
 
-def test_buy_form_still_records_trade_and_updates_holdings(monkeypatch):
-    client, transactions = fake_portfolio_client(monkeypatch)
-
-    app = submit_trade()
-
-    assert not app.exception
-    assert not app.error
-    transactions.insert.assert_called_once()
-    assert transactions.insert.call_args.args[0]["stock_id"] == "2330"
-    client.table("holdings").insert.assert_called_once()
-
-
-def test_sell_form_still_records_trade_and_updates_holdings(monkeypatch):
-    client, transactions = fake_portfolio_client(
-        monkeypatch, holdings=[{"shares": 1000, "cost_price": 90}]
-    )
-
-    app = submit_trade("賣出 (SELL)")
-
-    assert not app.exception
-    assert not app.error
-    transactions.insert.assert_called_once()
-    assert transactions.insert.call_args.args[0]["action"] == "SELL"
-    client.table("holdings").delete.assert_called_once()
+@pytest.mark.parametrize(("choice", "action"), [("買進 (BUY)", "BUY"), ("賣出 (SELL)", "SELL")])
+def test_form_receipt_and_next_trade_have_separate_identities(monkeypatch, choice, action):
+    client, trade = fake_portfolio_client(monkeypatch)
+    app = submit_trade(choice)
+    assert not app.exception and not app.error
+    calls = [c.args[1] for c in client.rpc.call_args_list if c.args[0] == "ninja_record_trade"]
+    assert len(calls) == 1
+    assert calls[0]["p_action"] == action and calls[0]["p_stock_id"] == "2330"
+    assert app.sidebar.success and not app.sidebar.radio
+    app.run()
+    assert trade.execute.call_count == 1
+    next(b for b in app.sidebar.button if b.label == "建立下一筆交易").click().run()
+    assert app.sidebar.radio and app.query_params["trade"][0] != calls[0]["p_request_id"]
 
 
-def fake_portfolio_client(monkeypatch, *, holdings=()):
+def fake_portfolio_client(monkeypatch):
     tables = {name: Mock() for name in ("holdings", "transactions", "daily_quotes")}
     empty = SimpleNamespace(data=[])
     for table in tables.values():
@@ -143,26 +127,29 @@ def fake_portfolio_client(monkeypatch, *, holdings=()):
         filtered.execute.return_value = empty
         filtered.order.return_value.limit.return_value.execute.return_value = empty
         table.select.return_value.order.return_value.limit.return_value.execute.return_value = empty
-    tables["holdings"].select.return_value.eq.return_value.execute.return_value = (
-        SimpleNamespace(data=list(holdings))
-    )
-
     client = Mock()
     client.table.side_effect = tables.__getitem__
     client.auth.sign_in_with_password.return_value = SimpleNamespace(
         session=SimpleNamespace(access_token="synthetic-access", expires_at=int(time()) + 600)
     )
     client.rpc.return_value.execute.return_value = SimpleNamespace(data="owner")
+    auth_rpc = client.rpc.return_value
+    trade = Mock()
+    trade.execute.return_value = SimpleNamespace(data={"status": "success", "realized_pnl": 0, "realized_roi": 0})
+    client.rpc.side_effect = lambda name, *args: trade if name == "ninja_record_trade" else auth_rpc
     monkeypatch.setattr(db_client, "get_supabase_client", lambda: client)
-    return client, tables["transactions"]
+    return client, trade
 
 
 def submit_trade(action="買進 (BUY)"):
     app = enter_login(AppTest.from_file(APP_PATH, default_timeout=20).run())
     app.sidebar.radio[0].set_value(action)
     app.sidebar.text_input[0].set_value("2330")
-    submit = next(button for button in app.sidebar.button if button.label.startswith("確認送出"))
-    return submit.click().run()
+    return submit_button(app).click().run()
+
+
+def submit_button(app):
+    return next(b for b in app.sidebar.button if b.label.startswith("確認送出"))
 
 
 def enter_login(app):
