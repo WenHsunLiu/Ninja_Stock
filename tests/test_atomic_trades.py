@@ -261,8 +261,19 @@ def test_parallel_buys_preserve_both_updates_and_cost(database, trial):
 
 
 def test_private_access_and_direct_write_permissions(database):
-    stock(database, "AUTH")
+    owner = stock(database, "AUTH")
+    owner.record_buy("AUTH", "2026-01-01", 100, 1)
+    ledger_view = """SET ROLE authenticated;
+                     SELECT set_config('request.jwt.claims', :'claims', false);
+                     SELECT (SELECT count(*) FROM holdings WHERE stock_id='AUTH'),
+                            (SELECT count(*) FROM transactions WHERE stock_id='AUTH');"""
+    def visible(user):
+        claims = json.dumps({"sub": user})
+        return database(ledger_view, "-v", f"claims={claims}").splitlines()[-1]
+
+    assert visible(OWNER) == "1|1"
     for user in (SYNC, str(uuid4())):
+        assert visible(user) == "0|0"
         svc = PortfolioService(client=SqlClient(database, user))
         with pytest.raises(APIError) as failure:
             svc.record_buy("AUTH", "2026-01-01", 100, 1)
