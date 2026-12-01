@@ -59,6 +59,40 @@ def database():
             assert sql("SELECT count(*) FROM transactions WHERE stock_id='OLD' AND request_id IS NULL") == "1"
             sql(f"""INSERT INTO auth.users VALUES ('{OWNER}','owner@local'),('{SYNC}','sync@local');
                 INSERT INTO ninja_stock_private.account_roles VALUES ('{OWNER}','owner'),('{SYNC}','market_sync');""")
+            # Only armed symbols pause after their ledger insert. The first writer
+            # holds the genuine RPC lock until PostgreSQL reports the waiting peer.
+            sql("""CREATE TABLE race_probe (
+                     stock_id text PRIMARY KEY, namespace oid NOT NULL,
+                     writer integer, waiter integer, lock_key oid);
+                   CREATE FUNCTION observe_trade_wait() RETURNS trigger LANGUAGE plpgsql AS $$
+                   DECLARE
+                     ns oid;
+                     expected_key oid;
+                     waiting_pid integer;
+                     deadline timestamptz := clock_timestamp() + interval '8 seconds';
+                   BEGIN
+                     SELECT namespace INTO ns FROM public.race_probe
+                      WHERE stock_id = NEW.stock_id AND writer IS NULL;
+                     IF NOT FOUND THEN RETURN NEW; END IF;
+                     expected_key := hashtext(CASE WHEN ns = 8061 THEN NEW.request_id::text
+                                                   ELSE NEW.stock_id END)::oid;
+                     LOOP
+                       SELECT pid INTO waiting_pid FROM pg_locks
+                        WHERE locktype = 'advisory' AND NOT granted AND classid = ns
+                          AND objid = expected_key AND objsubid = 2
+                          AND pg_backend_pid() = ANY(pg_blocking_pids(pid));
+                       EXIT WHEN waiting_pid IS NOT NULL;
+                       IF clock_timestamp() >= deadline THEN
+                         RAISE EXCEPTION 'No competing backend on expected trade lock';
+                       END IF;
+                       PERFORM pg_sleep(0.01);
+                     END LOOP;
+                     UPDATE public.race_probe SET writer = pg_backend_pid(), waiter = waiting_pid,
+                            lock_key = expected_key WHERE stock_id = NEW.stock_id;
+                     RETURN NEW;
+                   END; $$;
+                   CREATE TRIGGER observe_wait AFTER INSERT ON transactions
+                     FOR EACH ROW EXECUTE FUNCTION observe_trade_wait();""")
             yield sql
         finally:
             run(["pg_ctl", "-D", data, "-m", "fast", "-w", "stop"])
@@ -96,27 +130,40 @@ def stock(database, symbol):
     return PortfolioService(client=SqlClient(database))
 
 
-def race(first, second):
+def race(database, symbol, namespace, first, second):
+    database("INSERT INTO race_probe(stock_id, namespace) VALUES (:'s', :'ns')",
+             "-v", f"s={symbol}", "-v", f"ns={namespace}")
     barrier = Barrier(2)
     def worker(call):
         barrier.wait(timeout=5)
         return call()
     with ThreadPoolExecutor(max_workers=2) as pool:
         pending = [pool.submit(worker, call) for call in (first, second)]
-        return [p.result(timeout=15) for p in pending]
+        results = [p.result(timeout=15) for p in pending]
+    evidence = json.loads(database(
+        "SELECT row_to_json(p) FROM public.race_probe p WHERE stock_id = :'s'", "-v", f"s={symbol}"))
+    assert evidence["writer"] and evidence["waiter"] and evidence["writer"] != evidence["waiter"]
+    print("Observed PostgreSQL advisory lock:", json.dumps(evidence))
+    return results
 
 
-def test_replay_concurrent_buy_and_changed_payload(database):
-    svc = stock(database, "RETRY")
+@pytest.mark.parametrize("trial", range(1, 4))
+def test_replay_concurrent_buy_and_changed_payload(database, trial):
+    symbol = f"RETRY{trial}"
+    svc = stock(database, symbol)
     key = str(uuid4())
+
     def buy():
-        return svc.record_buy("RETRY", "2026-01-02", 100, 100, request_id=key)
-    left, right = race(buy, buy)
-    assert left == right == buy()
-    assert database("SELECT shares FROM holdings WHERE stock_id='RETRY'") == "100"
-    assert database("SELECT count(*) FROM transactions WHERE stock_id='RETRY'") == "1"
+        return svc.record_buy(symbol, "2026-01-02", 100, 100, request_id=key)
+
+    left, right = race(database, symbol, 8061, buy, buy)
+    assert left == right == buy() == {"status": "success", "stock_id": symbol, "action": "BUY"}
     with pytest.raises(TradeValidationError, match="其他內容"):
-        svc.record_buy("RETRY", "2026-01-02", 100, 101, request_id=key)
+        svc.record_buy(symbol, "2026-01-02", 100, 101, request_id=key)
+    assert database("SELECT shares,cost_price FROM holdings WHERE stock_id=:'s'",
+                    "-v", f"s={symbol}") == "100|100.00"
+    assert database("SELECT request_id,shares,fee,total_amount FROM transactions WHERE stock_id=:'s'",
+                    "-v", f"s={symbol}") == f"{key}|100|20.00|10020.00"
 
 
 def test_mid_write_failure_rolls_back_and_same_request_recovers(database):
@@ -137,31 +184,80 @@ def test_mid_write_failure_rolls_back_and_same_request_recovers(database):
     assert svc.record_buy("FAULT", "2026-01-02", 100, 5, request_id=key)["status"] == "success"
 
 
-def test_concurrent_sells_and_full_exit_replay(database):
-    svc = stock(database, "SELL")
-    svc.record_buy("SELL", "2026-01-01", 100, 100)
+@pytest.mark.parametrize("target", ["transactions", "holdings"])
+def test_failed_sale_preserves_existing_ledger_and_position(database, target):
+    symbol = "FAULT_TX" if target == "transactions" else "FAULT_H"
+    svc = stock(database, symbol)
+    svc.record_buy(symbol, "2026-01-01", 100, 10)
+    ledger = "SELECT row_to_json(t) FROM transactions t WHERE stock_id=:'s' ORDER BY id"
+    position = "SELECT row_to_json(h) FROM holdings h WHERE stock_id=:'s'"
+    args = ("-v", f"s={symbol}")
+    before = [database(stmt, *args) for stmt in (ledger, position)]
+    database(f"""CREATE OR REPLACE FUNCTION fail_write() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'synthetic failure'; END; $$;
+        CREATE TRIGGER injected AFTER INSERT OR UPDATE OR DELETE ON {target}
+        FOR EACH ROW EXECUTE FUNCTION fail_write();""")
+    key = str(uuid4())
     def sell():
+        return svc.record_sell(symbol, "2026-01-02", 110, 5, request_id=key)
+    try:
+        with pytest.raises(APIError) as failure:
+            sell()
+        assert failure.value.code == "P0001"
+        assert [database(stmt, *args) for stmt in (ledger, position)] == before
+    finally:
+        database(f"DROP TRIGGER injected ON {target}")
+    assert sell() == sell()
+    assert database("SELECT shares FROM holdings WHERE stock_id=:'s'", *args) == "5"
+    assert database("SELECT count(*) FROM transactions WHERE request_id=:'k'", "-v", f"k={key}") == "1"
+
+
+@pytest.mark.parametrize("trial", range(1, 4))
+def test_concurrent_sells_and_full_exit_replay(database, trial):
+    symbol = f"SELL{trial}"
+    svc = stock(database, symbol)
+    svc.record_buy(symbol, "2026-01-01", 100, 100)
+    first, second = str(uuid4()), str(uuid4())
+
+    def sell(key):
         try:
-            return svc.record_sell("SELL", "2026-01-02", 110, 80)["status"]
+            result = svc.record_sell(symbol, "2026-01-02", 110, 80, request_id=key)
         except TradeValidationError as exc:
             assert "超過" in str(exc)
-            return "rejected"
-    assert sorted(race(sell, sell)) == ["rejected", "success"]
-    assert database("SELECT shares FROM holdings WHERE stock_id='SELL'") == "20"
-    assert database("SELECT count(*) FROM transactions WHERE stock_id='SELL' AND action='SELL'") == "1"
+            return None
+        assert result["status"] == "success"
+        assert (result["realized_pnl"], result["realized_roi"]) == (754, 9.43)
+        return key
+
+    outcomes = race(database, symbol, 8062, lambda: sell(first), lambda: sell(second))
+    assert outcomes.count(None) == 1
+    winner = next(key for key in outcomes if key is not None)
+    args = ("-v", f"s={symbol}")
+    assert database("SELECT shares,cost_price FROM holdings WHERE stock_id=:'s'", *args) == "20|100.00"
+    assert database("""SELECT request_id,shares,fee,tax,total_amount,realized_pnl,realized_roi
+                        FROM transactions WHERE stock_id=:'s' AND action='SELL'""",
+                    *args) == f"{winner}|80|20.00|26.00|8754.00|754.00|9.43"
     key = str(uuid4())
     def close():
-        return svc.record_sell("SELL", "2026-01-03", 110, 20, request_id=key)
+        return svc.record_sell(symbol, "2026-01-03", 110, 20, request_id=key)
     assert close() == close()
-    assert database("SELECT count(*) FROM holdings WHERE stock_id='SELL'") == "0"
+    assert database("SELECT count(*) FROM holdings WHERE stock_id=:'s'", *args) == "0"
+    assert database("SELECT count(*) FROM transactions WHERE stock_id=:'s'", *args) == "3"
 
 
-def test_parallel_buys_preserve_both_updates_and_cost(database):
-    svc = stock(database, "BOTH")
+@pytest.mark.parametrize("trial", range(1, 4))
+def test_parallel_buys_preserve_both_updates_and_cost(database, trial):
+    symbol = f"BOTH{trial}"
+    svc = stock(database, symbol)
     def buy(price):
-        return svc.record_buy("BOTH", "2026-01-02", price, 5)
-    race(lambda: buy(100), lambda: buy(105))
-    assert database("SELECT shares,cost_price FROM holdings WHERE stock_id='BOTH'") == "10|102.50"
+        return svc.record_buy(symbol, "2026-01-02", price, 5)
+    results = race(database, symbol, 8062, lambda: buy(100), lambda: buy(105))
+    assert [result["status"] for result in results] == ["success", "success"]
+    args = ("-v", f"s={symbol}")
+    assert database("SELECT shares,cost_price FROM holdings WHERE stock_id=:'s'", *args) == "10|102.50"
+    assert database("""SELECT action,price,shares,fee,tax,total_amount FROM transactions
+                        WHERE stock_id=:'s' ORDER BY price""", *args).splitlines() == [
+        "BUY|100.00|5|20.00|0.00|520.00", "BUY|105.00|5|20.00|0.00|545.00"]
 
 
 def test_private_access_and_direct_write_permissions(database):
