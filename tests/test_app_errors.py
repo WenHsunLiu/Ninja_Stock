@@ -1,3 +1,4 @@
+from datetime import date, timedelta
 from pathlib import Path
 from time import time
 from types import SimpleNamespace
@@ -158,3 +159,31 @@ def enter_login(app):
     app.text_input[0].set_value("owner@example.invalid")
     app.text_input[1].set_value("synthetic-password")
     return app.button[0].click().run()
+
+
+def test_chart_uses_latest_sixty_sessions_in_chronological_order(monkeypatch):
+    import pandas as pd
+    import streamlit as st
+
+    client, _ = fake_portfolio_client(monkeypatch)
+    start = date(2026, 1, 1)
+    dates = [(start + timedelta(days=i)).isoformat() for i in range(65)]
+    quote_query = client.table("daily_quotes").select().eq()
+
+    def order_by_date(field, desc):
+        assert field == "date"
+        ordered = sorted(dates, reverse=desc)
+        rows = [dict(date=day, open=10, high=12, low=9, close=11, volume=3) for day in ordered]
+        result = Mock()
+        result.limit.side_effect = lambda n: SimpleNamespace(execute=lambda: SimpleNamespace(data=rows[:n]))
+        return result
+
+    quote_query.order.side_effect = order_by_date
+    draw = Mock()
+    monkeypatch.setattr(st, "plotly_chart", draw)
+    app = enter_login(AppTest.from_file(APP_PATH, default_timeout=20).run())
+
+    assert not app.exception
+    figure = draw.call_args.args[0]
+    assert [pd.Timestamp(point).date().isoformat() for point in figure.data[0].x] == dates[-60:]
+    assert figure.data[2].y[-1] == 11

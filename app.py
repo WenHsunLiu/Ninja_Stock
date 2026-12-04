@@ -312,7 +312,7 @@ if selected_stock:
             supabase.table("daily_quotes")
             .select("date, open, high, low, close, volume")
             .eq("stock_id", selected_stock)
-            .order("date", desc=False)
+            .order("date", desc=True)
             .limit(60)
             .execute()
         )
@@ -321,7 +321,7 @@ if selected_stock:
         quote_data = []
 
     if quote_data:
-        df_k = pd.DataFrame(quote_data)
+        df_k = pd.DataFrame(reversed(quote_data))
         df_k["date"] = pd.to_datetime(df_k["date"])
         df_k["close"] = df_k["close"].astype(float)
         df_k["open"] = df_k["open"].astype(float)

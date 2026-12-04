@@ -69,10 +69,13 @@ jobs:
       - name: 執行資料同步任務 (手動觸發指定參數)
         if: github.event_name == 'workflow_dispatch'
         env:
+          SYNC_ACTION: ${{ inputs.action }}
+          SYNC_SOURCE: ${{ inputs.source }}
+          SYNC_DAYS: ${{ inputs.days }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
           SUPABASE_SYNC_EMAIL: ${{ secrets.SUPABASE_SYNC_EMAIL }}
           SUPABASE_SYNC_PASSWORD: ${{ secrets.SUPABASE_SYNC_PASSWORD }}
           FINMIND_API_TOKEN: ${{ secrets.FINMIND_API_TOKEN }}
         run: |
-          python scripts/sync_data.py --action ${{ inputs.action }} --source ${{ inputs.source }} --days ${{ inputs.days }}
+          python scripts/sync_data.py --action "$SYNC_ACTION" --source "$SYNC_SOURCE" --days "$SYNC_DAYS"
