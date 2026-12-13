@@ -248,9 +248,9 @@ with col2:
     st.markdown(
         f"""
         <div class="metric-card">
-            <div class="metric-title">今日未實現總損益</div>
+            <div class="metric-title">未實現總損益（持有至今累積）</div>
             <div class="metric-value {color_cls}">{sign}NT$ {pnl:,}</div>
-            <div class="metric-sub {color_cls}">{sign}{roi:.2f}% (含稅費預估)</div>
+            <div class="metric-sub {color_cls}">{sign}{roi:.2f}%（未扣預估出清費稅）</div>
         </div>
         """,
         unsafe_allow_html=True,
