@@ -122,7 +122,9 @@ with st.sidebar:
             trans_date = st.date_input("成交日期", datetime.now().date())
             price = st.number_input("成交單價 (元)", min_value=0.1, value=100.0, step=0.5, format="%.2f")
             shares = st.number_input("成交股數 (1張 = 1000股)", min_value=1, value=1000, step=100)
-            fee_discount = st.slider("券商手續費折數", min_value=0.1, max_value=1.0, value=0.6, step=0.05, help="常見電子下單折數約 6 折 (0.6) 或 28 折 (0.28)")
+            fee_discount = st.number_input("券商手續費折數", min_value=0.01, max_value=1.0, value=1.0, step=0.01, format="%.2f", help="華南成交時按全額 0.1425% 收取（捨去至元；整股最低 20 元、零股最低 1 元），6.5 折差額於次月退回，故預設 1.00")
+            actual_fee = st.number_input("實付手續費 (選填，依對帳單；留空則自動估算)", min_value=0.0, value=None, step=1.0, format="%.2f")
+            actual_tax = st.number_input("實付證交稅 (選填，僅賣出；留空則自動估算)", min_value=0.0, value=None, step=1.0, format="%.2f")
             notes = st.text_input("投資備註 (選填，如: 突破月線進場)")
 
             submitted = st.form_submit_button("確認送出並更新庫存", use_container_width=True)
@@ -142,6 +144,7 @@ with st.sidebar:
                                 shares=int(shares),
                                 fee_discount=float(fee_discount),
                                 notes=notes, request_id=request_id,
+                                actual_fee=actual_fee,
                             )
                             receipt = f"✅ 成功記錄買進 {stock_id} {shares} 股！庫存均價已自動更新。"
                         else:
@@ -152,6 +155,7 @@ with st.sidebar:
                                 shares=int(shares),
                                 fee_discount=float(fee_discount),
                                 notes=notes, request_id=request_id,
+                                actual_fee=actual_fee, actual_tax=actual_tax,
                             )
                             pnl = res.get("realized_pnl", 0)
                             roi = res.get("realized_roi", 0)
@@ -162,6 +166,34 @@ with st.sidebar:
                         st.error(f"❌ {error}")
                     except Exception:
                         st.error("❌ 無法確認交易結果。請先檢查交易帳本與持股，如需重試，請用這張表單再次送出。")
+
+    with st.expander("💰 手續費月退入帳（沖減成本）"):
+        st.caption("華南成交時收全額手續費，6.5 折差額次月退回。依退款明細逐股輸入：持有中沖減剩餘成本，已出清計入已實現損益。")
+        try:
+            rebate_request_id = str(UUID(st.query_params.get("rebate", "")))
+        except ValueError:
+            rebate_request_id = str(uuid4())
+            st.query_params["rebate"] = rebate_request_id
+        with st.form(f"rebate_form_{rebate_request_id}", clear_on_submit=False):
+            rebate_stock = st.text_input("股票代號", max_chars=10, key="rebate_stock").strip()
+            rebate_date = st.date_input("退款入帳日", datetime.now().date(), key="rebate_date")
+            rebate_amount = st.number_input("退款金額 (元)", min_value=0.0, value=None, step=1.0, format="%.2f")
+            if st.form_submit_button("確認退款入帳", use_container_width=True):
+                if not rebate_stock or not rebate_amount:
+                    st.error("請輸入股票代號與退款金額！")
+                else:
+                    try:
+                        res = service.record_fee_rebate(
+                            rebate_stock, rebate_date.strftime("%Y-%m-%d"), float(rebate_amount),
+                            request_id=rebate_request_id,
+                        )
+                        where = "沖減持股成本" if res.get("applied_to") == "cost" else "計入已實現損益"
+                        st.success(f"✅ 已入帳 {rebate_stock} 退款 NT$ {rebate_amount:,.2f}（{where}）")
+                        st.query_params["rebate"] = str(uuid4())
+                    except TradeValidationError as error:
+                        st.error(f"❌ {error}")
+                    except Exception:
+                        st.error("❌ 無法確認退款結果。請先檢查持股成本，如需重試，請用這張表單再次送出。")
 
     st.markdown("---")
     st.info("💡 週一至週五 17:30 排定行情同步（臺灣時間）。入庫時間依排程執行與資料發布而定。")
@@ -279,6 +311,7 @@ else:
             "最新市價": f"{h['current_price']:.2f}",
             "今日漲跌": f"{h['today_change']:+.2f} ({h['today_change_percent']:+.2f}%)",
             "未實現損益": f"{sign}NT$ {pnl_val:,} ({sign}{roi_val:.2f}%)",
+            "預估出清淨損益": f"NT$ {h['est_net_pnl']:+,} (扣費 {h['est_exit_fee']:,.0f}、稅 {h['est_exit_tax']:,.0f})",
             "停損警戒價": f"{h['stop_loss_price']:.2f}",
             "新手守護診斷": diag_tags,
         })

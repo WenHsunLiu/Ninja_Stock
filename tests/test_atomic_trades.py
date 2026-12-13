@@ -161,9 +161,11 @@ def test_replay_concurrent_buy_and_changed_payload(database, trial):
     with pytest.raises(TradeValidationError, match="其他內容"):
         svc.record_buy(symbol, "2026-01-02", 100, 101, request_id=key)
     assert database("SELECT shares,cost_price FROM holdings WHERE stock_id=:'s'",
-                    "-v", f"s={symbol}") == "100|100.00"
-    assert database("SELECT request_id,shares,fee,total_amount FROM transactions WHERE stock_id=:'s'",
-                    "-v", f"s={symbol}") == f"{key}|100|20.00|10020.00"
+                    "-v", f"s={symbol}") == "100|100.1400"
+    # 華南零股：10,000 × 0.1425% = 14.25 → 捨去 14；買費計入成本 → 10,014
+    assert database("SELECT request_id,t.shares,fee,total_amount,cost_total FROM transactions t "
+                    "JOIN holdings h USING (stock_id) WHERE stock_id=:'s'",
+                    "-v", f"s={symbol}") == f"{key}|100|14.00|10014.00|10014.0000"
 
 
 def test_mid_write_failure_rolls_back_and_same_request_recovers(database):
@@ -226,17 +228,19 @@ def test_concurrent_sells_and_full_exit_replay(database, trial):
             assert "超過" in str(exc)
             return None
         assert result["status"] == "success"
-        assert (result["realized_pnl"], result["realized_roi"]) == (754, 9.43)
+        # 賣 80 股 × 110：費 12、稅 26、淨 8,762；移出成本 10,014 × 80/100 = 8,011.2
+        assert (result["realized_pnl"], result["realized_roi"]) == (750.8, 9.37)
         return key
 
     outcomes = race(database, symbol, 8062, lambda: sell(first), lambda: sell(second))
     assert outcomes.count(None) == 1
     winner = next(key for key in outcomes if key is not None)
     args = ("-v", f"s={symbol}")
-    assert database("SELECT shares,cost_price FROM holdings WHERE stock_id=:'s'", *args) == "20|100.00"
-    assert database("""SELECT request_id,shares,fee,tax,total_amount,realized_pnl,realized_roi
+    assert database("SELECT shares,cost_price,cost_total FROM holdings WHERE stock_id=:'s'",
+                    *args) == "20|100.1400|2002.8000"
+    assert database("""SELECT request_id,shares,fee,tax,total_amount,realized_pnl,realized_roi,cost_removed
                         FROM transactions WHERE stock_id=:'s' AND action='SELL'""",
-                    *args) == f"{winner}|80|20.00|26.00|8754.00|754.00|9.43"
+                    *args) == f"{winner}|80|12.00|26.00|8762.00|750.8000|9.37|8011.2000"
     key = str(uuid4())
     def close():
         return svc.record_sell(symbol, "2026-01-03", 110, 20, request_id=key)
@@ -254,10 +258,13 @@ def test_parallel_buys_preserve_both_updates_and_cost(database, trial):
     results = race(database, symbol, 8062, lambda: buy(100), lambda: buy(105))
     assert [result["status"] for result in results] == ["success", "success"]
     args = ("-v", f"s={symbol}")
-    assert database("SELECT shares,cost_price FROM holdings WHERE stock_id=:'s'", *args) == "10|102.50"
+    # 含費加權成本（所有者 2026-12-14 核定）：零股費各 1 元 → (501 + 526) / 10 = 102.70。
+    # 舊測例 102.50 不含買費；費各 20 元時含費應為 106.50（見 test_cost_basis）。
+    assert database("SELECT shares,cost_price,cost_total FROM holdings WHERE stock_id=:'s'",
+                    *args) == "10|102.7000|1027.0000"
     assert database("""SELECT action,price,shares,fee,tax,total_amount FROM transactions
                         WHERE stock_id=:'s' ORDER BY price""", *args).splitlines() == [
-        "BUY|100.00|5|20.00|0.00|520.00", "BUY|105.00|5|20.00|0.00|545.00"]
+        "BUY|100.00|5|1.00|0.00|501.00", "BUY|105.00|5|1.00|0.00|526.00"]
 
 
 def test_private_access_and_direct_write_permissions(database):
@@ -284,3 +291,25 @@ def test_private_access_and_direct_write_permissions(database):
     assert database("""SELECT bool_and(NOT has_table_privilege('authenticated', t, perm))
         FROM unnest(ARRAY['public.holdings','public.transactions']) t
         CROSS JOIN unnest(ARRAY['INSERT','UPDATE','DELETE']) perm""") == "t"
+
+
+def test_fee_rebate_reduces_cost_then_realized_after_exit(database):
+    svc = stock(database, "REBATE")
+    svc.record_buy("REBATE", "2026-12-01", 100, 100)  # 全額費 14 → 成本 10,014
+    args = ("-v", "s=REBATE")
+    key = str(uuid4())
+    def rebate():
+        return svc.record_fee_rebate("REBATE", "2027-01-20", 5, request_id=key)
+    assert rebate() == rebate() == {"status": "success", "stock_id": "REBATE",
+                                    "applied_to": "cost", "amount": 5}
+    assert database("SELECT shares,cost_price,cost_total FROM holdings WHERE stock_id=:'s'",
+                    *args) == "100|100.0900|10009.0000"
+    with pytest.raises(TradeValidationError, match="其他內容"):
+        svc.record_fee_rebate("REBATE", "2027-01-20", 6, request_id=key)
+    with pytest.raises(TradeValidationError, match="剩餘成本"):
+        svc.record_fee_rebate("REBATE", "2027-01-20", 10009)
+    assert svc.record_sell("REBATE", "2027-01-21", 110, 100)["realized_pnl"] == 943
+    assert svc.record_fee_rebate("REBATE", "2027-02-20", 3)["applied_to"] == "realized"
+    assert database("SELECT count(*) FROM holdings WHERE stock_id=:'s'", *args) == "0"
+    assert database("SELECT string_agg(applied_to || ':' || amount, ',' ORDER BY received_at) "
+                    "FROM fee_rebates WHERE stock_id=:'s'", *args) == "cost:5.00,realized:3.00"
