@@ -313,3 +313,31 @@ def test_fee_rebate_reduces_cost_then_realized_after_exit(database):
     assert database("SELECT count(*) FROM holdings WHERE stock_id=:'s'", *args) == "0"
     assert database("SELECT string_agg(applied_to || ':' || amount, ',' ORDER BY received_at) "
                     "FROM fee_rebates WHERE stock_id=:'s'", *args) == "cost:5.00,realized:3.00"
+
+
+def test_ledger_export_is_read_only_and_limited_to_sync_and_owner(database):
+    svc = stock(database, "LEDG")
+    svc.record_buy("LEDG", "2026-12-10", 100, 10)
+    svc.record_sell("LEDG", "2026-12-11", 110, 4)
+    database("""INSERT INTO daily_quotes(stock_id, date, close) VALUES
+                ('LEDG','2026-12-10',99),('LEDG','2026-12-11',105)""")
+    export = SqlClient(database, SYNC).rpc("ninja_ledger_export", {}).execute().data
+    trades = [t for t in export["trades"] if t["stock_id"] == "LEDG"]
+    assert [(t["action"], t["shares"]) for t in trades] == [("BUY", 10), ("SELL", 4)]
+    assert float(trades[0]["total_amount"]) == 1001.0      # 1,000 + 零股手續費 1
+    held = [h for h in export["holdings"] if h["stock_id"] == "LEDG"]
+    assert held[0]["shares"] == 6 and float(held[0]["close"]) == 105.0
+    assert held[0]["close_date"] == "2026-12-11"
+    held = database(f"""SET ROLE authenticated; SET request.jwt.claims = '{{"sub":"{SYNC}"}}';
+                        SELECT string_agg(stock_id, ',') FROM public.ninja_held_symbols();""")
+    assert "LEDG" in held.split(",")
+    assert SqlClient(database, OWNER).rpc("ninja_ledger_export", {}).execute().data == export
+    with pytest.raises(APIError):
+        SqlClient(database, str(uuid4())).rpc("ninja_ledger_export", {}).execute()
+    for role in ("anon", "service_role"):
+        with pytest.raises(subprocess.CalledProcessError):
+            database(f"SET ROLE {role}; SELECT public.ninja_ledger_export();")
+    # market_sync 仍不能直接讀帳務表
+    with pytest.raises(subprocess.CalledProcessError):
+        database(f"""SET ROLE authenticated; SET request.jwt.claims = '{{"sub":"{SYNC}"}}';
+                     SELECT CASE WHEN count(*) = 0 THEN 1/0 END FROM transactions;""")

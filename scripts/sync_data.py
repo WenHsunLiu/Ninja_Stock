@@ -99,8 +99,8 @@ def resolve_stock_list(args, repo: SupabaseRepository) -> list[str]:
         stocks = repo.get_watchlist_stock_ids()
         if not stocks:
             print("⚠️ 目前 watchlist (自選股) 表中沒有股票，將自動回退使用預設 core 核心股票！")
-            return settings.CORE_STOCKS
-        return stocks
+            stocks = list(settings.CORE_STOCKS)
+        return with_held_stocks(stocks, repo)
 
     if args.source == "all_active":
         stocks = repo.get_active_stock_ids(limit=args.limit)
@@ -113,7 +113,12 @@ def resolve_stock_list(args, repo: SupabaseRepository) -> list[str]:
     stocks = settings.CORE_STOCKS
     if args.limit:
         stocks = stocks[: args.limit]
-    return stocks
+    return with_held_stocks(list(stocks), repo)
+
+
+def with_held_stocks(stocks: list[str], repo: SupabaseRepository) -> list[str]:
+    """持有中的股票一定要有收盤價，帳本才能估市值。"""
+    return list(dict.fromkeys(stocks + repo.get_held_stock_ids()))
 
 
 def resolve_date_range(args) -> tuple[str, str]:

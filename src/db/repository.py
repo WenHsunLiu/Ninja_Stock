@@ -110,3 +110,8 @@ class SupabaseRepository:
         """取得自選股清單中的股票代號"""
         res = self.client.rpc("ninja_watchlist_symbols").execute()
         return [row["stock_id"] for row in (res.data or [])]
+
+    def get_held_stock_ids(self) -> List[str]:
+        """取得持有中的股票代號（帳本估市值需要它們的收盤價）"""
+        res = self.client.rpc("ninja_held_symbols").execute()
+        return [row["stock_id"] for row in (res.data or [])]

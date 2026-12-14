@@ -33,6 +33,9 @@ on:
         required: false
         default: '3'
 
+permissions:
+  contents: read
+
 jobs:
   sync:
     name: Run Daily FinMind to Supabase Sync
@@ -79,3 +82,13 @@ jobs:
           FINMIND_API_TOKEN: ${{ secrets.FINMIND_API_TOKEN }}
         run: |
           python scripts/sync_data.py --action "$SYNC_ACTION" --source "$SYNC_SOURCE" --days "$SYNC_DAYS"
+
+      - name: 同步真實買賣與股票市值到 Google 帳本
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          SUPABASE_SYNC_EMAIL: ${{ secrets.SUPABASE_SYNC_EMAIL }}
+          SUPABASE_SYNC_PASSWORD: ${{ secrets.SUPABASE_SYNC_PASSWORD }}
+          LEDGER_SPREADSHEET_ID: ${{ secrets.LEDGER_SPREADSHEET_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: python scripts/sync_ledger.py
